@@ -1,5 +1,6 @@
 const path = require('path');
 const fs = require('fs');
+const crypto = require('crypto');
 const express = require('express');
 const cors = require('cors');
 const session = require('express-session');
@@ -173,6 +174,16 @@ async function start() {
     }
   } catch (err) {
     console.warn('Migration check failed:', err.message || err);
+  }
+
+  // Ensure orders epoch exists (changes on admin reset, read by SPOCK2)
+  try {
+    const epoch = await db.get('SELECT value FROM app_settings WHERE key = ?', 'orders_epoch');
+    if (!epoch) {
+      await db.run('INSERT INTO app_settings (key, value) VALUES (?, ?)', 'orders_epoch', crypto.randomBytes(8).toString('hex'));
+    }
+  } catch (err) {
+    console.warn('orders_epoch init failed:', err.message || err);
   }
 
   // Ensure guest ordering setting exists (default off)
@@ -357,10 +368,45 @@ async function start() {
     }
   });
 
+  // Stations-Kennung eines SPOCK2-Clients (z. B. "kitchen", "counter")
+  const STATION_RE = /^[A-Za-z0-9_-]{1,32}$/;
+  function parseStation(value) {
+    if (value === undefined || value === null || value === '') return { station: null };
+    const station = String(value).trim();
+    if (!STATION_RE.test(station)) return { error: 'invalid station' };
+    return { station };
+  }
+
+  // GET /api/orders
+  //   ?status=open                       — wie bisher
+  //   ?status=open&station=kitchen       — offene Bestellungen, die diese Station
+  //                                        noch nicht erledigt hat
+  //   ?station=kitchen&unprinted=1&after_id=N
+  //                                      — Bestellungen mit id > N (jeder Status),
+  //                                        deren Druck diese Station noch nicht
+  //                                        bestätigt hat. Damit holt ein Client
+  //                                        nach einem Ausfall auch Bestellungen
+  //                                        nach, die inzwischen bezahlt/erledigt sind.
   app.get('/api/orders', async (req, res) => {
     const { status } = req.query;
+    const parsed = parseStation(req.query.station);
+    if (parsed.error) return res.status(400).json({ error: parsed.error });
+    const station = parsed.station;
+    const unprinted = ['1', 'true', 'yes'].includes(String(req.query.unprinted || '').toLowerCase());
     let rows;
-    if (status) rows = await db.all('SELECT * FROM orders WHERE status = ? ORDER BY created_at DESC', status);
+    if (station && unprinted) {
+      const afterId = Number.parseInt(req.query.after_id ?? '0', 10);
+      if (!Number.isInteger(afterId) || afterId < 0) return res.status(400).json({ error: 'invalid after_id' });
+      const where = ['o.id > ?', `NOT EXISTS (SELECT 1 FROM order_stations s WHERE s.order_id = o.id AND s.station = ? AND s.printed_at IS NOT NULL)`];
+      const params = [afterId, station];
+      if (status) { where.push('o.status = ?'); params.push(status); }
+      rows = await db.all(`SELECT o.* FROM orders o WHERE ${where.join(' AND ')} ORDER BY o.id ASC`, params);
+    } else if (station) {
+      const where = [`NOT EXISTS (SELECT 1 FROM order_stations s WHERE s.order_id = o.id AND s.station = ? AND s.completed_at IS NOT NULL)`];
+      const params = [station];
+      if (status) { where.unshift('o.status = ?'); params.unshift(status); }
+      rows = await db.all(`SELECT o.* FROM orders o WHERE ${where.join(' AND ')} ORDER BY o.created_at DESC`, params);
+    } else if (status) rows = await db.all('SELECT * FROM orders WHERE status = ? ORDER BY created_at DESC', status);
     else rows = await db.all('SELECT * FROM orders ORDER BY created_at DESC');
     // attach items with category info
     for (const o of rows) {
@@ -515,10 +561,86 @@ async function start() {
     res.json({ ok: true });
   });
 
+  // Fähigkeiten + Epoche für SPOCK2. Die Epoche ändert sich beim Admin-Reset,
+  // damit Stationen erkennen, dass Order-IDs wieder bei 1 beginnen.
+  app.get('/api/station-info', async (req, res) => {
+    try {
+      const epoch = await db.get('SELECT value FROM app_settings WHERE key = ?', 'orders_epoch');
+      const max = await db.get('SELECT MAX(id) AS maxId FROM orders');
+      res.json({ stationApi: 1, ordersEpoch: epoch ? epoch.value : null, maxOrderId: max && max.maxId ? max.maxId : 0 });
+    } catch (err) {
+      console.error('GET /api/station-info', err);
+      res.status(500).json({ error: 'internal' });
+    }
+  });
+
+  // Druckbestätigung einer Station: { station: "kitchen" }.
+  // { station, skipped: true }: Bestellung hat nichts für diese Station. Sie
+  // verlässt den Feed und gilt für die Station sofort als erledigt, damit sie
+  // das Schließen der Bestellung nicht blockiert.
+  app.post('/api/orders/:id/printed', async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'invalid id' });
+    const parsed = parseStation(req.body && req.body.station);
+    if (parsed.error || !parsed.station) return res.status(400).json({ error: parsed.error || 'station required' });
+    const skipped = !!(req.body && req.body.skipped === true);
+    try {
+      const order = await db.get('SELECT id FROM orders WHERE id = ?', id);
+      if (!order) return res.status(404).json({ error: 'not found' });
+      if (skipped) {
+        await db.run(
+          `INSERT INTO order_stations (order_id, station, printed_at, completed_at) VALUES (?, ?, datetime('now'), datetime('now'))
+           ON CONFLICT(order_id, station) DO UPDATE SET printed_at = COALESCE(printed_at, excluded.printed_at),
+                                                       completed_at = COALESCE(completed_at, excluded.completed_at)`,
+          [id, parsed.station]
+        );
+      } else {
+        await db.run(
+          `INSERT INTO order_stations (order_id, station, printed_at) VALUES (?, ?, datetime('now'))
+           ON CONFLICT(order_id, station) DO UPDATE SET printed_at = COALESCE(printed_at, excluded.printed_at)`,
+          [id, parsed.station]
+        );
+      }
+      res.json({ ok: true, skipped });
+    } catch (err) {
+      console.error('POST /api/orders/:id/printed', err);
+      res.status(500).json({ error: 'internal' });
+    }
+  });
+
+  // Ohne Body: Bestellung global erledigen (wie bisher, z. B. Küchenansicht im Browser).
+  // Mit { station }: nur für diese Station erledigen. Die Bestellung wird erst
+  // "complete", wenn jede Station, die sie gedruckt hat, sie erledigt hat.
   app.post('/api/orders/:id/complete', async (req, res) => {
     const id = req.params.id;
-    await db.run('UPDATE orders SET status = ? WHERE id = ?', 'complete', id);
-    res.json({ ok: true });
+    const parsed = parseStation(req.body && req.body.station);
+    if (parsed.error) return res.status(400).json({ error: parsed.error });
+    if (!parsed.station) {
+      await db.run('UPDATE orders SET status = ? WHERE id = ?', 'complete', id);
+      return res.json({ ok: true, status: 'complete' });
+    }
+    try {
+      const order = await db.get('SELECT id, status FROM orders WHERE id = ?', id);
+      if (!order) return res.status(404).json({ error: 'not found' });
+      await db.run(
+        `INSERT INTO order_stations (order_id, station, completed_at) VALUES (?, ?, datetime('now'))
+         ON CONFLICT(order_id, station) DO UPDATE SET completed_at = COALESCE(completed_at, excluded.completed_at)`,
+        [order.id, parsed.station]
+      );
+      const pending = await db.get(
+        'SELECT COUNT(*) AS cnt FROM order_stations WHERE order_id = ? AND printed_at IS NOT NULL AND completed_at IS NULL',
+        order.id
+      );
+      let status = order.status;
+      if (pending.cnt === 0 && order.status === 'open') {
+        await db.run('UPDATE orders SET status = ? WHERE id = ?', 'complete', order.id);
+        status = 'complete';
+      }
+      res.json({ ok: true, status, station: parsed.station });
+    } catch (err) {
+      console.error('POST /api/orders/:id/complete', err);
+      res.status(500).json({ error: 'internal' });
+    }
   });
 
   function mapSettlementRow(row) {
@@ -884,6 +1006,13 @@ async function start() {
     try {
       // Delete all orders (order_items are ON DELETE CASCADE)
       await db.run('DELETE FROM orders');
+      await db.run('DELETE FROM order_stations');
+      // Neue Epoche: SPOCK2-Stationen leeren daraufhin ihr Druck-Ledger
+      await db.run(
+        `INSERT INTO app_settings (key, value) VALUES ('orders_epoch', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        crypto.randomBytes(8).toString('hex')
+      );
       await db.run('DELETE FROM settlement_slips');
       // Try to reset autoincrement counters (optional)
       try { await db.run("DELETE FROM sqlite_sequence WHERE name IN ('orders','order_items','settlement_slips')"); } catch {}
