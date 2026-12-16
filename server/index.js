@@ -176,6 +176,28 @@ async function start() {
     console.warn('Migration check failed:', err.message || err);
   }
 
+  // Migration: stations.feed_after_id
+  try {
+    const cols = await db.all("PRAGMA table_info('stations')");
+    if (!cols.find(c => c.name === 'feed_after_id')) {
+      await db.run('ALTER TABLE stations ADD COLUMN feed_after_id INTEGER DEFAULT 0');
+      console.log('Migration: added feed_after_id column to stations');
+    }
+  } catch (err) {
+    console.warn('Migration check failed:', err.message || err);
+  }
+
+  // Migration: orders.auto_complete (SPOCK2 "Auto-Erledigt nach Druck")
+  try {
+    const cols = await db.all("PRAGMA table_info('orders')");
+    if (!cols.find(c => c.name === 'auto_complete')) {
+      await db.run('ALTER TABLE orders ADD COLUMN auto_complete INTEGER DEFAULT 0');
+      console.log('Migration: added auto_complete column to orders');
+    }
+  } catch (err) {
+    console.warn('Migration check failed:', err.message || err);
+  }
+
   // Ensure orders epoch exists (changes on admin reset, read by SPOCK2)
   try {
     const epoch = await db.get('SELECT value FROM app_settings WHERE key = ?', 'orders_epoch');
@@ -377,6 +399,66 @@ async function start() {
     return { station };
   }
 
+  // Eine Station gilt als aktiv, solange sie den Nachhol-Feed abruft. Aktive
+  // Stationen müssen eine Bestellung erst drucken oder überspringen, bevor die
+  // Bestellung schließt. Wer länger weg ist, blockiert nichts.
+  const STATION_ACTIVE_SECONDS = 120;
+
+  // feed_after_id: Untergrenze, mit der die Station ihren Feed abruft. Nur
+  // Bestellungen darüber bekommt sie zu sehen; nur auf die kann sie warten.
+  async function touchStation(station, afterId) {
+    await db.run(
+      `INSERT INTO stations (station, last_seen_at, feed_after_id) VALUES (?, datetime('now'), ?)
+       ON CONFLICT(station) DO UPDATE SET last_seen_at = excluded.last_seen_at,
+                                          feed_after_id = excluded.feed_after_id`,
+      [station, afterId]
+    );
+  }
+
+  // Schließt eine offene Bestellung, sobald jede beteiligte Station fertig ist.
+  // Manuell (ohne auto): beteiligt ist jede Station mit Eintrag; fertig heißt
+  // erledigt, wer gedruckt hat, muss also auch erledigen.
+  // Auto-Erledigt (auto_complete): Zusätzlich beteiligt ist jede aktive
+  // Station, die die Bestellung im Feed sieht (id > feed_after_id). Fertig
+  // heißt dann schon gedruckt bzw. übersprungen (printed_at) oder erledigt.
+  async function maybeCompleteOrder(orderId) {
+    const order = await db.get('SELECT id, status, auto_complete FROM orders WHERE id = ?', orderId);
+    if (!order) return null;
+    if (order.status !== 'open') return order.status;
+    const rows = await db.all('SELECT station, printed_at, completed_at FROM order_stations WHERE order_id = ?', orderId);
+    if (rows.length === 0) return order.status;
+    const byStation = new Map(rows.map(r => [r.station, r]));
+    const auto = order.auto_complete === 1;
+    if (auto) {
+      const active = await db.all(
+        `SELECT station FROM stations
+         WHERE last_seen_at >= datetime('now', ?) AND COALESCE(feed_after_id, 0) < ?`,
+        [`-${STATION_ACTIVE_SECONDS} seconds`, order.id]
+      );
+      for (const a of active) if (!byStation.has(a.station)) byStation.set(a.station, null);
+    }
+    for (const row of byStation.values()) {
+      const done = !!row && (!!row.completed_at || (auto && !!row.printed_at));
+      if (!done) return order.status;
+    }
+    await db.run("UPDATE orders SET status = 'complete' WHERE id = ? AND status = 'open'", orderId);
+    return 'complete';
+  }
+
+  // Bestellungen nachprüfen, die nur noch auf eine inzwischen inaktive Station
+  // warten. Höchstens alle 30 s.
+  let lastStationSweep = 0;
+  async function sweepStationOrders() {
+    const now = Date.now();
+    if (now - lastStationSweep < 30000) return;
+    lastStationSweep = now;
+    const open = await db.all(
+      `SELECT DISTINCT o.id FROM orders o JOIN order_stations s ON s.order_id = o.id
+       WHERE o.status = 'open' AND o.auto_complete = 1`
+    );
+    for (const o of open) await maybeCompleteOrder(o.id);
+  }
+
   // GET /api/orders
   //   ?status=open                       — wie bisher
   //   ?status=open&station=kitchen       — offene Bestellungen, die diese Station
@@ -397,6 +479,12 @@ async function start() {
     if (station && unprinted) {
       const afterId = Number.parseInt(req.query.after_id ?? '0', 10);
       if (!Number.isInteger(afterId) || afterId < 0) return res.status(400).json({ error: 'invalid after_id' });
+      try {
+        await touchStation(station, afterId);
+        await sweepStationOrders();
+      } catch (err) {
+        console.warn('station sweep failed:', err.message || err);
+      }
       const where = ['o.id > ?', `NOT EXISTS (SELECT 1 FROM order_stations s WHERE s.order_id = o.id AND s.station = ? AND s.printed_at IS NOT NULL)`];
       const params = [afterId, station];
       if (status) { where.push('o.status = ?'); params.push(status); }
@@ -601,7 +689,8 @@ async function start() {
           [id, parsed.station]
         );
       }
-      res.json({ ok: true, skipped });
+      const status = await maybeCompleteOrder(id);
+      res.json({ ok: true, skipped, status });
     } catch (err) {
       console.error('POST /api/orders/:id/printed', err);
       res.status(500).json({ error: 'internal' });
@@ -610,7 +699,9 @@ async function start() {
 
   // Ohne Body: Bestellung global erledigen (wie bisher, z. B. Küchenansicht im Browser).
   // Mit { station }: nur für diese Station erledigen. Die Bestellung wird erst
-  // "complete", wenn jede Station, die sie gedruckt hat, sie erledigt hat.
+  // "complete", wenn jede beteiligte Station fertig ist (siehe maybeCompleteOrder).
+  // Mit { station, auto: true } ("Auto-Erledigt nach Druck"): Für diese
+  // Bestellung zählt bei allen Stationen schon der Druck als erledigt.
   app.post('/api/orders/:id/complete', async (req, res) => {
     const id = req.params.id;
     const parsed = parseStation(req.body && req.body.station);
@@ -627,15 +718,10 @@ async function start() {
          ON CONFLICT(order_id, station) DO UPDATE SET completed_at = COALESCE(completed_at, excluded.completed_at)`,
         [order.id, parsed.station]
       );
-      const pending = await db.get(
-        'SELECT COUNT(*) AS cnt FROM order_stations WHERE order_id = ? AND printed_at IS NOT NULL AND completed_at IS NULL',
-        order.id
-      );
-      let status = order.status;
-      if (pending.cnt === 0 && order.status === 'open') {
-        await db.run('UPDATE orders SET status = ? WHERE id = ?', 'complete', order.id);
-        status = 'complete';
+      if (req.body && req.body.auto === true) {
+        await db.run('UPDATE orders SET auto_complete = 1 WHERE id = ?', order.id);
       }
+      const status = await maybeCompleteOrder(order.id);
       res.json({ ok: true, status, station: parsed.station });
     } catch (err) {
       console.error('POST /api/orders/:id/complete', err);
@@ -1007,6 +1093,7 @@ async function start() {
       // Delete all orders (order_items are ON DELETE CASCADE)
       await db.run('DELETE FROM orders');
       await db.run('DELETE FROM order_stations');
+      await db.run('DELETE FROM stations');
       // Neue Epoche: SPOCK2-Stationen leeren daraufhin ihr Druck-Ledger
       await db.run(
         `INSERT INTO app_settings (key, value) VALUES ('orders_epoch', ?)

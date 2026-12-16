@@ -145,11 +145,37 @@ async function main() {
     await fetch(base + `/api/orders/${sid}/printed`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ station: 'smoke_c' }) });
     r = await fetch(base + `/api/orders/${sid}/complete`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ station: 'smoke_c' }) });
     check('skipping station does not block completion', (await r.json()).status === 'complete');
+    // auto: true (Auto-Erledigt nach Druck): schließt, sobald alle aktiven
+    // Stationen gedruckt haben – auch wenn die andere Station nicht "erledigt" drückt
+    await db.run("UPDATE orders SET status = 'open', auto_complete = 0 WHERE id = ?", sid);
+    await db.run('DELETE FROM order_stations WHERE order_id = ?', sid);
+    await feed('smoke_k'); await feed('smoke_c');  // beide Stationen aktiv
+    const post = (path, body) => fetch(base + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    await post(`/api/orders/${sid}/printed`, { station: 'smoke_k' });
+    r = await post(`/api/orders/${sid}/complete`, { station: 'smoke_k', auto: true });
+    check('auto complete waits for active station that has not printed', (await r.json()).status === 'open');
+    r = await post(`/api/orders/${sid}/printed`, { station: 'smoke_c' });
+    check('auto complete closes order once all stations printed', (await r.json()).status === 'complete');
+    // Manuell: eine aktive Station ohne Eintrag blockiert nicht
+    await db.run("UPDATE orders SET status = 'open', auto_complete = 0 WHERE id = ?", sid);
+    await db.run('DELETE FROM order_stations WHERE order_id = ?', sid);
+    await post(`/api/orders/${sid}/printed`, { station: 'smoke_k' });
+    r = await post(`/api/orders/${sid}/complete`, { station: 'smoke_k' });
+    check('manual complete ignores active station without row', (await r.json()).status === 'complete');
+    // Auto: Station, deren Feed-Untergrenze über der Bestellung liegt, blockiert nicht
+    await db.run("UPDATE orders SET status = 'open', auto_complete = 0 WHERE id = ?", sid);
+    await db.run('DELETE FROM order_stations WHERE order_id = ?', sid);
+    await fetch(base + `/api/orders?station=smoke_new&unprinted=1&after_id=${sid}`);
+    await post(`/api/orders/${sid}/printed`, { station: 'smoke_k' });
+    await post(`/api/orders/${sid}/printed`, { station: 'smoke_c' });
+    r = await post(`/api/orders/${sid}/complete`, { station: 'smoke_k', auto: true });
+    check('auto complete ignores station that cannot see the order', (await r.json()).status === 'complete');
     r = await fetch(base + '/api/orders?station=bad%20station&unprinted=1');
     check('invalid station rejected (400)', r.status === 400);
 
     // cleanup created order + restore guest flag default off
     await db.run('DELETE FROM order_stations WHERE order_id = ?', createdOrderId);
+    await db.run("DELETE FROM stations WHERE station IN ('smoke_k', 'smoke_c', 'smoke_new')");
     await db.run('DELETE FROM order_items WHERE order_id = ?', createdOrderId);
     await db.run('DELETE FROM orders WHERE id = ?', createdOrderId);
     await db.run("UPDATE app_settings SET value = '0' WHERE key = 'guest_ordering_enabled'");

@@ -62,3 +62,11 @@ CREATE TABLE IF NOT EXISTS order_stations (
   completed_at TEXT,
   PRIMARY KEY (order_id, station)
 );
+
+-- Zuletzt gesehene SPOCK2-Stationen (Nachhol-Feed); aktive Stationen müssen
+-- eine Bestellung drucken oder überspringen, bevor sie schließt
+CREATE TABLE IF NOT EXISTS stations (
+  station TEXT PRIMARY KEY,
+  last_seen_at TEXT NOT NULL,
+  feed_after_id INTEGER DEFAULT 0
+);

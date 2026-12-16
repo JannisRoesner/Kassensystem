@@ -142,9 +142,13 @@ Jede Station meldet sich mit einer Kennung (`station`, 1–32 Zeichen `A–Z a�
 - GET `/api/station-info` — `{ stationApi: 1, ordersEpoch, maxOrderId }`. `ordersEpoch` ändert sich beim Admin-Reset, damit Stationen erkennen, dass die IDs wieder bei 1 beginnen
 - POST `/api/orders/:id/printed` — `{ station }` bestätigt den Druck für diese Station. Mit `skipped: true` hatte die Bestellung nichts für diese Station: Sie verlässt den Feed und blockiert das Schließen nicht
 - GET `/api/orders?status=open&station=<s>` — offene Bestellungen, die diese Station noch nicht erledigt hat
-- POST `/api/orders/:id/complete` mit `{ station }` — erledigt die Bestellung nur für diese Station. Die Bestellung wird `complete`, sobald jede Station, die sie gedruckt hat, sie erledigt hat. Ohne Body bleibt das alte Verhalten (sofort global erledigt).
+- POST `/api/orders/:id/complete` mit `{ station }` — erledigt die Bestellung nur für diese Station. Die Bestellung wird `complete`, sobald jede beteiligte Station fertig ist (siehe unten). Ohne Body bleibt das alte Verhalten (sofort global erledigt).
 
-Der Status liegt in der Tabelle `order_stations` und wird beim Admin-Reset mit gelöscht.
+- POST `/api/orders/:id/complete` mit `{ station, auto: true }` — „Auto-Erledigt nach Druck“: Für diese Bestellung zählt bei allen Stationen schon der Druck (oder das Überspringen) als erledigt.
+
+Ohne `auto` schließt eine Bestellung, wenn jede Station, die sie gedruckt hat, sie auch erledigt hat. Mit `auto` ist zusätzlich jede **aktive** Station beteiligt, die die Bestellung in ihrem Feed sieht (Bestell-ID über ihrem `after_id`). Aktiv ist eine Station, die den Nachhol-Feed in den letzten 120 s abgerufen hat. Die Bestellung schließt dann, sobald jede beteiligte Station gedruckt oder übersprungen hat. Eine ausgefallene Station blockiert das Schließen höchstens kurz.
+
+Der Status liegt in den Tabellen `order_stations` und `stations` und wird beim Admin-Reset mit gelöscht.
 
 #### Tisch-Service (Bezahlen)
 - GET `/api/tables` — verfügbare Tische (öffentlich)
