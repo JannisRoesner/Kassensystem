@@ -67,5 +67,6 @@ CREATE TABLE IF NOT EXISTS order_stations (
 -- eine Bestellung drucken oder überspringen, bevor sie schließt
 CREATE TABLE IF NOT EXISTS stations (
   station TEXT PRIMARY KEY,
-  last_seen_at TEXT NOT NULL
+  last_seen_at TEXT NOT NULL,
+  feed_after_id INTEGER DEFAULT 0
 );

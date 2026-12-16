@@ -146,7 +146,7 @@ Jede Station meldet sich mit einer Kennung (`station`, 1–32 Zeichen `A–Z a�
 
 - POST `/api/orders/:id/complete` mit `{ station, auto: true }` — „Auto-Erledigt nach Druck“: Für diese Bestellung zählt bei allen Stationen schon der Druck (oder das Überspringen) als erledigt.
 
-Beteiligt an einer Bestellung ist jede Station, die sie gedruckt, übersprungen oder erledigt hat, und jede **aktive** Station. Aktiv ist eine Station, die den Nachhol-Feed in den letzten 120 s abgerufen hat. Eine ausgefallene Station blockiert das Schließen also höchstens kurz.
+Ohne `auto` schließt eine Bestellung, wenn jede Station, die sie gedruckt hat, sie auch erledigt hat. Mit `auto` ist zusätzlich jede **aktive** Station beteiligt, die die Bestellung in ihrem Feed sieht (Bestell-ID über ihrem `after_id`). Aktiv ist eine Station, die den Nachhol-Feed in den letzten 120 s abgerufen hat. Die Bestellung schließt dann, sobald jede beteiligte Station gedruckt oder übersprungen hat. Eine ausgefallene Station blockiert das Schließen höchstens kurz.
 
 Der Status liegt in den Tabellen `order_stations` und `stations` und wird beim Admin-Reset mit gelöscht.
 

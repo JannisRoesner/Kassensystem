@@ -176,6 +176,17 @@ async function start() {
     console.warn('Migration check failed:', err.message || err);
   }
 
+  // Migration: stations.feed_after_id
+  try {
+    const cols = await db.all("PRAGMA table_info('stations')");
+    if (!cols.find(c => c.name === 'feed_after_id')) {
+      await db.run('ALTER TABLE stations ADD COLUMN feed_after_id INTEGER DEFAULT 0');
+      console.log('Migration: added feed_after_id column to stations');
+    }
+  } catch (err) {
+    console.warn('Migration check failed:', err.message || err);
+  }
+
   // Migration: orders.auto_complete (SPOCK2 "Auto-Erledigt nach Druck")
   try {
     const cols = await db.all("PRAGMA table_info('orders')");
@@ -393,18 +404,23 @@ async function start() {
   // Bestellung schließt. Wer länger weg ist, blockiert nichts.
   const STATION_ACTIVE_SECONDS = 120;
 
-  async function touchStation(station) {
+  // feed_after_id: Untergrenze, mit der die Station ihren Feed abruft. Nur
+  // Bestellungen darüber bekommt sie zu sehen; nur auf die kann sie warten.
+  async function touchStation(station, afterId) {
     await db.run(
-      `INSERT INTO stations (station, last_seen_at) VALUES (?, datetime('now'))
-       ON CONFLICT(station) DO UPDATE SET last_seen_at = excluded.last_seen_at`,
-      station
+      `INSERT INTO stations (station, last_seen_at, feed_after_id) VALUES (?, datetime('now'), ?)
+       ON CONFLICT(station) DO UPDATE SET last_seen_at = excluded.last_seen_at,
+                                          feed_after_id = excluded.feed_after_id`,
+      [station, afterId]
     );
   }
 
   // Schließt eine offene Bestellung, sobald jede beteiligte Station fertig ist.
-  // Beteiligt: jede Station mit Eintrag in order_stations und jede aktive Station.
-  // Fertig: erledigt (completed_at) – oder, wenn eine Station "Auto-Erledigt
-  // nach Druck" gemeldet hat, schon gedruckt bzw. übersprungen (printed_at).
+  // Manuell (ohne auto): beteiligt ist jede Station mit Eintrag; fertig heißt
+  // erledigt, wer gedruckt hat, muss also auch erledigen.
+  // Auto-Erledigt (auto_complete): Zusätzlich beteiligt ist jede aktive
+  // Station, die die Bestellung im Feed sieht (id > feed_after_id). Fertig
+  // heißt dann schon gedruckt bzw. übersprungen (printed_at) oder erledigt.
   async function maybeCompleteOrder(orderId) {
     const order = await db.get('SELECT id, status, auto_complete FROM orders WHERE id = ?', orderId);
     if (!order) return null;
@@ -412,12 +428,15 @@ async function start() {
     const rows = await db.all('SELECT station, printed_at, completed_at FROM order_stations WHERE order_id = ?', orderId);
     if (rows.length === 0) return order.status;
     const byStation = new Map(rows.map(r => [r.station, r]));
-    const active = await db.all(
-      `SELECT station FROM stations WHERE last_seen_at >= datetime('now', ?)`,
-      `-${STATION_ACTIVE_SECONDS} seconds`
-    );
-    for (const a of active) if (!byStation.has(a.station)) byStation.set(a.station, null);
     const auto = order.auto_complete === 1;
+    if (auto) {
+      const active = await db.all(
+        `SELECT station FROM stations
+         WHERE last_seen_at >= datetime('now', ?) AND COALESCE(feed_after_id, 0) < ?`,
+        [`-${STATION_ACTIVE_SECONDS} seconds`, order.id]
+      );
+      for (const a of active) if (!byStation.has(a.station)) byStation.set(a.station, null);
+    }
     for (const row of byStation.values()) {
       const done = !!row && (!!row.completed_at || (auto && !!row.printed_at));
       if (!done) return order.status;
@@ -435,7 +454,7 @@ async function start() {
     lastStationSweep = now;
     const open = await db.all(
       `SELECT DISTINCT o.id FROM orders o JOIN order_stations s ON s.order_id = o.id
-       WHERE o.status = 'open' AND (o.auto_complete = 1 OR s.completed_at IS NOT NULL)`
+       WHERE o.status = 'open' AND o.auto_complete = 1`
     );
     for (const o of open) await maybeCompleteOrder(o.id);
   }
@@ -458,14 +477,14 @@ async function start() {
     const unprinted = ['1', 'true', 'yes'].includes(String(req.query.unprinted || '').toLowerCase());
     let rows;
     if (station && unprinted) {
+      const afterId = Number.parseInt(req.query.after_id ?? '0', 10);
+      if (!Number.isInteger(afterId) || afterId < 0) return res.status(400).json({ error: 'invalid after_id' });
       try {
-        await touchStation(station);
+        await touchStation(station, afterId);
         await sweepStationOrders();
       } catch (err) {
         console.warn('station sweep failed:', err.message || err);
       }
-      const afterId = Number.parseInt(req.query.after_id ?? '0', 10);
-      if (!Number.isInteger(afterId) || afterId < 0) return res.status(400).json({ error: 'invalid after_id' });
       const where = ['o.id > ?', `NOT EXISTS (SELECT 1 FROM order_stations s WHERE s.order_id = o.id AND s.station = ? AND s.printed_at IS NOT NULL)`];
       const params = [afterId, station];
       if (status) { where.push('o.status = ?'); params.push(status); }
