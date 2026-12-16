@@ -53,3 +53,12 @@ CREATE TABLE IF NOT EXISTS settlement_slips (
   created_at TEXT NOT NULL,
   completed_at TEXT
 );
+
+-- Druck-/Erledigt-Status pro SPOCK2-Station (z. B. kitchen, counter)
+CREATE TABLE IF NOT EXISTS order_stations (
+  order_id INTEGER NOT NULL,
+  station TEXT NOT NULL,
+  printed_at TEXT,
+  completed_at TEXT,
+  PRIMARY KEY (order_id, station)
+);

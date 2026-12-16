@@ -132,9 +132,18 @@ Hinweis: Im Container liefert Express das gebaute Frontend aus `server/public` a
   - Gast-Bestellung: zusätzlich `{ guest: true, customerName }` — nur erlaubt, wenn Gäste-Bestellung aktiviert ist; Bon weist „GAST <Name>" aus
 - GET `/api/orders?status=open|paid|complete` — Bestellungen filtern nach Status
 - POST `/api/orders/:id/pay` — Bestellung als bezahlt markieren
-- POST `/api/orders/:id/complete` — Bestellung als erledigt markieren
+- POST `/api/orders/:id/complete` — Bestellung als erledigt markieren. Mit Body `{ station }` nur für diese Station (siehe unten)
 - GET `/api/settlements?status=open|complete` — Abrechnungszettel für Spock2 (öffentlicher Poll, analog zu offenen Bestellungen)
 - POST `/api/settlements/:id/complete` — Zettel als gedruckt/erledigt markieren
+
+#### Mehrere SPOCK2-Stationen (z. B. Küche + Theke)
+Jede Station meldet sich mit einer Kennung (`station`, 1–32 Zeichen `A–Z a–z 0–9 _ -`).
+- GET `/api/orders?station=<s>&unprinted=1&after_id=<n>` — alle Bestellungen mit `id > n`, deren Druck die Station noch nicht bestätigt hat, **unabhängig vom Status**. So holt eine Station nach einem Ausfall auch Bestellungen nach, die inzwischen bezahlt oder erledigt sind.
+- POST `/api/orders/:id/printed` — `{ station }` bestätigt den Druck für diese Station
+- GET `/api/orders?status=open&station=<s>` — offene Bestellungen, die diese Station noch nicht erledigt hat
+- POST `/api/orders/:id/complete` mit `{ station }` — erledigt die Bestellung nur für diese Station. Die Bestellung wird `complete`, sobald jede Station, die sie gedruckt hat, sie erledigt hat. Ohne Body bleibt das alte Verhalten (sofort global erledigt).
+
+Der Status liegt in der Tabelle `order_stations` und wird beim Admin-Reset mit gelöscht.
 
 #### Tisch-Service (Bezahlen)
 - GET `/api/tables` — verfügbare Tische (öffentlich)
