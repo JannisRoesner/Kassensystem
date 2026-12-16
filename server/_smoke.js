@@ -135,6 +135,16 @@ async function main() {
     check('per-station open view', kView.includes(sid) && !cView.includes(sid));
     r = await fetch(base + `/api/orders/${sid}/complete`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ station: 'smoke_k' }) });
     check('last station completes order', (await r.json()).status === 'complete');
+    const info = await (await fetch(base + '/api/station-info')).json();
+    check('GET /api/station-info', info.stationApi === 1 && typeof info.ordersEpoch === 'string' && info.maxOrderId >= sid, JSON.stringify(info));
+    // skipped: Station hat nichts zu drucken -> blockiert das Schließen nicht
+    await db.run("UPDATE orders SET status = 'open' WHERE id = ?", sid);
+    await db.run('DELETE FROM order_stations WHERE order_id = ?', sid);
+    await fetch(base + `/api/orders/${sid}/printed`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ station: 'smoke_k', skipped: true }) });
+    check('skipped order leaves station feed', !(await feed('smoke_k')).includes(sid));
+    await fetch(base + `/api/orders/${sid}/printed`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ station: 'smoke_c' }) });
+    r = await fetch(base + `/api/orders/${sid}/complete`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ station: 'smoke_c' }) });
+    check('skipping station does not block completion', (await r.json()).status === 'complete');
     r = await fetch(base + '/api/orders?station=bad%20station&unprinted=1');
     check('invalid station rejected (400)', r.status === 400);
 

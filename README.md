@@ -139,7 +139,8 @@ Hinweis: Im Container liefert Express das gebaute Frontend aus `server/public` a
 #### Mehrere SPOCK2-Stationen (z. B. Küche + Theke)
 Jede Station meldet sich mit einer Kennung (`station`, 1–32 Zeichen `A–Z a–z 0–9 _ -`).
 - GET `/api/orders?station=<s>&unprinted=1&after_id=<n>` — alle Bestellungen mit `id > n`, deren Druck die Station noch nicht bestätigt hat, **unabhängig vom Status**. So holt eine Station nach einem Ausfall auch Bestellungen nach, die inzwischen bezahlt oder erledigt sind.
-- POST `/api/orders/:id/printed` — `{ station }` bestätigt den Druck für diese Station
+- GET `/api/station-info` — `{ stationApi: 1, ordersEpoch, maxOrderId }`. `ordersEpoch` ändert sich beim Admin-Reset, damit Stationen erkennen, dass die IDs wieder bei 1 beginnen
+- POST `/api/orders/:id/printed` — `{ station }` bestätigt den Druck für diese Station. Mit `skipped: true` hatte die Bestellung nichts für diese Station: Sie verlässt den Feed und blockiert das Schließen nicht
 - GET `/api/orders?status=open&station=<s>` — offene Bestellungen, die diese Station noch nicht erledigt hat
 - POST `/api/orders/:id/complete` mit `{ station }` — erledigt die Bestellung nur für diese Station. Die Bestellung wird `complete`, sobald jede Station, die sie gedruckt hat, sie erledigt hat. Ohne Body bleibt das alte Verhalten (sofort global erledigt).
 

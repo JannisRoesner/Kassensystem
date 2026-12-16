@@ -1,5 +1,6 @@
 const path = require('path');
 const fs = require('fs');
+const crypto = require('crypto');
 const express = require('express');
 const cors = require('cors');
 const session = require('express-session');
@@ -173,6 +174,16 @@ async function start() {
     }
   } catch (err) {
     console.warn('Migration check failed:', err.message || err);
+  }
+
+  // Ensure orders epoch exists (changes on admin reset, read by SPOCK2)
+  try {
+    const epoch = await db.get('SELECT value FROM app_settings WHERE key = ?', 'orders_epoch');
+    if (!epoch) {
+      await db.run('INSERT INTO app_settings (key, value) VALUES (?, ?)', 'orders_epoch', crypto.randomBytes(8).toString('hex'));
+    }
+  } catch (err) {
+    console.warn('orders_epoch init failed:', err.message || err);
   }
 
   // Ensure guest ordering setting exists (default off)
@@ -550,21 +561,47 @@ async function start() {
     res.json({ ok: true });
   });
 
-  // Druckbestätigung einer Station: { station: "kitchen" }
+  // Fähigkeiten + Epoche für SPOCK2. Die Epoche ändert sich beim Admin-Reset,
+  // damit Stationen erkennen, dass Order-IDs wieder bei 1 beginnen.
+  app.get('/api/station-info', async (req, res) => {
+    try {
+      const epoch = await db.get('SELECT value FROM app_settings WHERE key = ?', 'orders_epoch');
+      const max = await db.get('SELECT MAX(id) AS maxId FROM orders');
+      res.json({ stationApi: 1, ordersEpoch: epoch ? epoch.value : null, maxOrderId: max && max.maxId ? max.maxId : 0 });
+    } catch (err) {
+      console.error('GET /api/station-info', err);
+      res.status(500).json({ error: 'internal' });
+    }
+  });
+
+  // Druckbestätigung einer Station: { station: "kitchen" }.
+  // { station, skipped: true }: Bestellung hat nichts für diese Station. Sie
+  // verlässt den Feed und gilt für die Station sofort als erledigt, damit sie
+  // das Schließen der Bestellung nicht blockiert.
   app.post('/api/orders/:id/printed', async (req, res) => {
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'invalid id' });
     const parsed = parseStation(req.body && req.body.station);
     if (parsed.error || !parsed.station) return res.status(400).json({ error: parsed.error || 'station required' });
+    const skipped = !!(req.body && req.body.skipped === true);
     try {
       const order = await db.get('SELECT id FROM orders WHERE id = ?', id);
       if (!order) return res.status(404).json({ error: 'not found' });
-      await db.run(
-        `INSERT INTO order_stations (order_id, station, printed_at) VALUES (?, ?, datetime('now'))
-         ON CONFLICT(order_id, station) DO UPDATE SET printed_at = COALESCE(printed_at, excluded.printed_at)`,
-        [id, parsed.station]
-      );
-      res.json({ ok: true });
+      if (skipped) {
+        await db.run(
+          `INSERT INTO order_stations (order_id, station, printed_at, completed_at) VALUES (?, ?, datetime('now'), datetime('now'))
+           ON CONFLICT(order_id, station) DO UPDATE SET printed_at = COALESCE(printed_at, excluded.printed_at),
+                                                       completed_at = COALESCE(completed_at, excluded.completed_at)`,
+          [id, parsed.station]
+        );
+      } else {
+        await db.run(
+          `INSERT INTO order_stations (order_id, station, printed_at) VALUES (?, ?, datetime('now'))
+           ON CONFLICT(order_id, station) DO UPDATE SET printed_at = COALESCE(printed_at, excluded.printed_at)`,
+          [id, parsed.station]
+        );
+      }
+      res.json({ ok: true, skipped });
     } catch (err) {
       console.error('POST /api/orders/:id/printed', err);
       res.status(500).json({ error: 'internal' });
@@ -970,6 +1007,12 @@ async function start() {
       // Delete all orders (order_items are ON DELETE CASCADE)
       await db.run('DELETE FROM orders');
       await db.run('DELETE FROM order_stations');
+      // Neue Epoche: SPOCK2-Stationen leeren daraufhin ihr Druck-Ledger
+      await db.run(
+        `INSERT INTO app_settings (key, value) VALUES ('orders_epoch', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        crypto.randomBytes(8).toString('hex')
+      );
       await db.run('DELETE FROM settlement_slips');
       // Try to reset autoincrement counters (optional)
       try { await db.run("DELETE FROM sqlite_sequence WHERE name IN ('orders','order_items','settlement_slips')"); } catch {}
